@@ -52,11 +52,12 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const [rate, setRate] = useState(1);
   const [waiting, setWaiting] = useState(false);
   const [err, setErr] = useState("");
-  /* 取播放地址失败后手动重试：递增即重新触发拉取 */
+  /* 递增即重新请求当前集的播放地址 */
   const [playTry, setPlayTry] = useState(0);
+  const lastAutomaticReload = useRef<{ key: string; at: number } | null>(null);
   const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
   const [descOpen, setDescOpen] = useState(false);
-  /* 续播：拿到时长后再 seek 一次（只对进入时那一条生效） */
+  /* 续播：拿到时长后跳回历史进度或重新加载前的位置 */
   const resumeRef = useRef<{ key: string; t: number } | null>(
     startTime && startTime > 1 ? { key: `${videoIds[startIndex]}:${startEp || 1}`, t: startTime } : null,
   );
@@ -133,6 +134,30 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const episodes = detail?.episodes || [];
   const post = posts[curId];
 
+  const reloadPlayback = () => {
+    const position = videoRef.current?.el()?.currentTime;
+    if (position && Number.isFinite(position)) resumeRef.current = { key: playKey, t: position };
+    setErr("");
+    setWaiting(true);
+    setPlayUrls((urls) => {
+      const next = { ...urls };
+      delete next[playKey];
+      return next;
+    });
+    setPlayTry((attempt) => attempt + 1);
+  };
+
+  const handlePlaybackError = (message: string, streamForbidden?: boolean) => {
+    const last = lastAutomaticReload.current;
+    const now = performance.now();
+    if (streamForbidden && (last?.key !== playKey || now - last.at >= 30_000)) {
+      lastAutomaticReload.current = { key: playKey, at: now };
+      reloadPlayback();
+      return;
+    }
+    setErr(message);
+  };
+
   /* 观看进度：onTime 里每 5 秒落一次；拖动进度条期间忽略底层 timeupdate 防止进度条回跳 */
   const onTimeTick = (t: number) => {
     liveRef.current = { id: curId, ep: curEp, dur: duration, t };
@@ -146,7 +171,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     }
   };
 
-  /* 拿到时长后再续播：只对进入时那一条生效，且不跳到片尾 */
+  /* 拿到时长后恢复当前集的进度，避开片尾 */
   const onDurationTick = (d: number) => {
     setDuration(d);
     liveRef.current = { ...liveRef.current, dur: d };
@@ -837,7 +862,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       onPause={() => setPaused(true)}
                       onWaiting={() => setWaiting(true)}
                       onEnded={() => { const next = episodes.find((e) => e.ep_num === curEp + 1); if (next) pickEp(next.ep_num); }}
-                      onError={(m) => setErr(m)}
+                      onError={handlePlaybackError}
                     />
                   </div>
 
@@ -870,7 +895,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                         <span>视频暂时无法加载</span>
                         <span className="text-[10.5px] hg-ink-4 max-w-[240px] text-center break-all">{err}</span>
                         <button className="px-4 py-1.5 rounded-full hg-chip-strong hg-link text-[12.5px] font-semibold pressable"
-                          onClick={() => { setErr(""); setWaiting(true); videoRef.current?.reload(); }}>
+                          onClick={reloadPlayback}>
                           重新加载
                         </button>
                       </div>
@@ -971,7 +996,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     <span>视频暂时无法加载</span>
                     <span className="text-[10.5px] hg-ink-4 max-w-[240px] text-center break-all">{err}</span>
                     <button className="px-4 py-1.5 rounded-full hg-chip-strong hg-link text-[12.5px] font-semibold pressable"
-                      onClick={() => { setErr(""); setWaiting(true); setPlayTry((n) => n + 1); }}>
+                      onClick={reloadPlayback}>
                       重新加载
                     </button>
                   </div>

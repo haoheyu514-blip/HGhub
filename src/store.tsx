@@ -106,7 +106,8 @@ function applyTheme(theme: Theme) {
 type Store = {
   platform: Platform;
   theme: Theme; setTheme: (t: Theme) => void;
-  tab: Tab; setTab: (t: Tab) => void;
+  tab: Tab; setTab: (t: Tab) => void; selectTab: (t: Tab) => void;
+  homeRefresh: number;
   stack: Page[]; push: (p: PageInput) => void; pop: () => void;
   user: User | null; setUser: (u: User | null) => void;
   loginOpen: boolean; setLoginOpen: (b: boolean) => void;
@@ -139,6 +140,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [p, setP] = useState<Persist>(loadPersist);
   const [theme, setThemeState] = useState<Theme>(readTheme);
   const [tab, setTabRaw] = useState<Tab>("home");
+  const [homeRefresh, setHomeRefresh] = useState(0);
   const [stack, setStack] = useState<Page[]>([]);
   const [user, setUser] = useState<User | null>(null);
   const [loginOpen, setLoginOpen] = useState(false);
@@ -194,6 +196,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setTab = useCallback((t: Tab) => { setTabRaw(t); setStack([]); setCleanState(false); }, []);
+  const selectTab = useCallback((t: Tab) => {
+    if (t === "home" && tab === "home" && !stack.length && !loginOpen) {
+      setHomeRefresh((version) => version + 1);
+      return;
+    }
+    setTab(t);
+  }, [tab, stack.length, loginOpen, setTab]);
   const push = useCallback((pg: PageInput) => {
     setCleanState(false);
     setStack((s) => [...s, { ...pg, key: `p${++seq}` } as Page]);
@@ -289,7 +298,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<Store>(() => ({
     platform: envPlatform,
     theme, setTheme: setThemeState,
-    tab, setTab, stack, push, pop,
+    tab, setTab, selectTab, homeRefresh, stack, push, pop,
     user, setUser, loginOpen, setLoginOpen, logout,
     likes: p.likes, favs: p.favs, history: p.history, follows: p.follows,
     isLiked: (id) => p.likes.includes(id),
@@ -301,7 +310,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     searchHist: p.searchHist, addSearch, clearSearchHist,
     strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toasts, toast,
-  }), [theme, tab, setTab, stack, push, pop, user, loginOpen, logout,
+  }), [theme, tab, setTab, selectTab, homeRefresh, stack, push, pop, user, loginOpen, logout,
     p, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, addHistory, clearHistory,
     setMuted, setMuteOnStartup, setVolume, addSearch, clearSearchHist, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity,
     toasts, toast, theater, setTheater, fs, setFs, clean, setClean]);

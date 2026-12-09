@@ -19,7 +19,7 @@ import { IGrid, IGridF, IHome, IHomeF, ISearch, IUser, IUserF, Logo } from "./ic
 
 /* ============ 底部标签栏（Android）—— 细瘦纯文字、低侵入 ============ */
 function TabBar() {
-  const { tab, setTab, theme } = useStore();
+  const { tab, selectTab, theme } = useStore();
   const items: { k: Tab; label: string }[] = [
     { k: "home", label: "首页" },
     { k: "search", label: "搜索" },
@@ -43,7 +43,7 @@ function TabBar() {
         {items.map(({ k, label }) => {
           const on = tab === k;
           return (
-            <button key={k} onClick={() => setTab(k)} className="flex-1 h-full flex items-center justify-center pressable">
+            <button key={k} onClick={() => selectTab(k)} className="flex-1 h-full flex items-center justify-center pressable">
               <span className="text-[12.5px] leading-none transition-colors duration-200"
                 style={{
                   fontWeight: on ? 700 : 400,

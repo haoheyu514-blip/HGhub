@@ -1,7 +1,6 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 主线路直接提供业务 API，其他线路保留原有网关请求协议。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -464,7 +463,7 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 主线路直接请求业务 API，其他线路按原有网关协议发送。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -483,23 +482,36 @@ pub async fn edge(
     {
         return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
     }
-    let (encoded, ctype) = match &body {
-        Some(v) => (
-            B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
-            "application/json",
-        ),
-        None => (String::new(), ""),
+    let direct = cur == DEFAULT_BASE;
+    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
+    let operation = edge_operation(path);
+    // 取播放地址的 POST 没有副作用，和 GET 一样允许重试。
+    let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
+        || (method.eq_ignore_ascii_case("POST") && operation == "play");
+    let (url, transport_method, transport_body) = if direct {
+        let transport_method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|_| "业务请求方法无效")?;
+        (format!("{cur}{path}"), transport_method, body)
+    } else {
+        let (encoded, content_type) = match &body {
+            Some(value) => (
+                B64.encode(serde_json::to_vec(value).map_err(|e| e.to_string())?),
+                "application/json",
+            ),
+            None => (String::new(), ""),
+        };
+        (
+            format!("{cur}/api/edge/request"),
+            reqwest::Method::POST,
+            Some(json!({
+                "method": method,
+                "path": path,
+                "body": encoded,
+                "content_type": content_type,
+            })),
+        )
     };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
-
-    let url = format!("{cur}/api/edge/request");
     let referer = format!("{cur}/");
-    let token = token.map(|s| s.to_string());
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -508,17 +520,12 @@ pub async fn edge(
         .host_str()
         .unwrap()
         .to_string();
-    let operation = edge_operation(path);
     let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
-    // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
-    let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
-        || (method.eq_ignore_ascii_case("POST") && operation == "play");
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
-        let token = token.clone();
+        let transport_method = transport_method.clone();
+        let transport_body = transport_body.as_ref();
         let url = url.clone();
         let referer = referer.clone();
         let line_host = line_host.clone();
@@ -536,14 +543,14 @@ pub async fn edge(
                     let (target, client) = client_for(next.as_str()).await?;
                     target_host = target.host_str().unwrap_or("").to_string();
                     let mut req = client
-                        .post(target.clone())
+                        .request(transport_method.clone(), target.clone())
                         .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
+                        .header("Referer", &referer);
+                    if let Some(body) = transport_body {
+                        req = req.json(body);
+                    }
+                    if let Some(token) = token.filter(|token| !token.is_empty()) {
+                        req = req.bearer_auth(token);
                     }
                     let resp = req.send().await.map_err(|e| err_text(&e))?;
                     let status = resp.status();
@@ -554,6 +561,9 @@ pub async fn edge(
                     gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
                     // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
                     if status.is_redirection() {
+                        if direct {
+                            return Err("业务接口重定向已拒绝".into());
+                        }
                         if hop == 5 {
                             return Err("重定向次数超过限制".into());
                         }
@@ -657,6 +667,15 @@ pub async fn fetch_bytes(url: &str) -> Result<(Option<String>, Vec<u8>), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires access to the live primary upstream"]
+    async fn primary_home_feed_uses_the_supported_api() {
+        let feed = edge(DEFAULT_BASE, "GET", "/api/videos?page=1&size=10", None, None)
+            .await
+            .expect("primary upstream should serve the home feed");
+        assert!(feed["items"].as_array().is_some_and(|items| !items.is_empty()));
+    }
 
     #[tokio::test]
     async fn terminal_errors_do_not_retry_but_transient_failures_can_recover() {

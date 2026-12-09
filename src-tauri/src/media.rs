@@ -347,6 +347,12 @@ fn segment_response(
     )
 }
 
+/// 上游拒绝（403，多为播放地址过期）单独返回 403，让播放器能区别于一般代理失败并重新取地址。
+fn stream_error(error: String) -> Response<Vec<u8>> {
+    let status = if error.starts_with("HTTP 403 ") { 403 } else { 502 };
+    respond(status, "text/plain", error.into_bytes(), "no-store")
+}
+
 /// 统一入口：`<LOCAL_ORIGIN>/img?u=` / `hls?u=` / `seg?u=`
 ///
 /// `origin` 是本平台自定义协议的完整基址，见 [`LOCAL_ORIGIN`]；用于改写 m3u8 里的
@@ -387,13 +393,13 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
                 text.as_bytes().to_vec(),
                 "no-store",
             ),
-            Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
+            Err(e) => stream_error(e),
         },
         "/seg" => match load_segment(&target).await {
             Ok((ctype, bytes)) => {
                 segment_response(&target, ctype.as_deref(), bytes.as_ref().clone(), origin)
             }
-            Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
+            Err(e) => stream_error(e),
         },
         _ => respond(404, "text/plain", b"not found".to_vec(), "no-store"),
     };
@@ -407,6 +413,12 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forbidden_stream_is_distinct_from_other_proxy_errors() {
+        assert_eq!(stream_error("HTTP 403 Forbidden".into()).status(), 403);
+        assert_eq!(stream_error("HTTP 503 Service Unavailable".into()).status(), 502);
+    }
 
     #[test]
     fn dateranges_keep_timing_and_scte_metadata_but_drop_external_resources() {

@@ -14,7 +14,6 @@ export type VideoHandle = {
   rate: (r: number) => void;
   mute: (m: boolean) => void;
   volume: (v: number) => void;
-  reload: () => void;
 };
 
 type Props = {
@@ -41,7 +40,7 @@ type Props = {
   onPause?: () => void;
   onWaiting?: () => void;
   onEnded?: () => void;
-  onError?: (msg: string) => void;
+  onError?: (msg: string, streamForbidden?: boolean) => void;
   onClick?: () => void;
   className?: string;
 };
@@ -102,17 +101,14 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       const resumeOnce = () => {
         v.removeEventListener("seeked", resumeOnce);
         v.removeEventListener("canplay", resumeOnce);
-        if (activity.isActive()) v.play().catch(() => {});
+        window.clearTimeout(fallback);
+        if (v.paused) activity.play("seek_resume", true);
       };
       v.addEventListener("seeked", resumeOnce, { once: true });
       v.addEventListener("canplay", resumeOnce, { once: true });
       // 兜底：若 350ms 内已经就绪则直接播
-      window.setTimeout(() => {
-        if (v.readyState >= 2 && v.paused && activity.isActive()) {
-          v.removeEventListener("seeked", resumeOnce);
-          v.removeEventListener("canplay", resumeOnce);
-          v.play().catch(() => {});
-        }
+      const fallback = window.setTimeout(() => {
+        if (v.readyState >= 2 && !v.seeking) resumeOnce();
       }, 350);
     }
   };
@@ -132,24 +128,6 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     rate: (r: number) => { const v = videoRef.current; if (v) v.playbackRate = r; },
     mute: (m: boolean) => { const v = videoRef.current; if (v) v.muted = m; },
     volume: (vol: number) => { const v = videoRef.current; if (v) v.volume = vol; },
-    reload: () => {
-      const v = videoRef.current;
-      if (!v) return;
-      recoverCountRef.current = 0;
-      const cur = v.currentTime || 0;
-      if (hlsRef.current) {
-        try {
-          hlsRef.current.startLoad(cur);
-          activity.play("reload");
-          return;
-        } catch { /* ignore */ }
-      }
-      v.load();
-      if (cur > 0) {
-        try { v.currentTime = cur; } catch { /* ignore */ }
-      }
-      activity.play("reload");
-    },
   }));
 
   useEffect(() => {
@@ -221,6 +199,12 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
         setReady(true);
       });
       hls.on(Hls.Events.ERROR, (_e, data) => {
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && data.response?.code === 403) {
+          hls.stopLoad();
+          if (activity.isActive()) onError?.("播放地址已失效", true);
+          return;
+        }
+
         // 非致命卡顿错误（常见于拖动进度条后缓冲空洞）：主动触发加载与微调跳帧
         if (!data.fatal) {
           if (

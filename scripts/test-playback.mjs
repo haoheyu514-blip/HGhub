@@ -14,14 +14,14 @@ import { createServer as createViteServer } from "vite";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { values: args } = parseArgs({ options: {
   "media-dir": { type: "string" }, output: { type: "string" }, "browser-executable": { type: "string" },
-  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms" }, help: { type: "boolean" },
+  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms,expired" }, help: { type: "boolean" },
 } });
 if (args.help) {
-  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms]");
+  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms,expired]");
   process.exit(0);
 }
 const scenarios = args.scenarios.split(",");
-assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms"].includes(s)), "Unknown scenario");
+assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms", "expired"].includes(s)), "Unknown scenario");
 const output = resolve(args.output || join(root, "test-results", "playback", new Date().toISOString().replace(/[:.]/g, "-")));
 await mkdir(dirname(output), { recursive: true });
 await mkdir(output); // Refuse to overwrite artifacts from an earlier run.
@@ -42,8 +42,9 @@ async function serveMedia(dir) {
     try {
       let body, kind;
       if (url.pathname === "/hls") {
+        const ticket = new URL(url.searchParams.get("u")).searchParams.get("ticket") || "legacy";
         body = Buffer.from(manifest.split("\n").map(line => !line || line.startsWith("#") ? line :
-          `http://hg.localhost/seg?u=${encodeURIComponent(`https://media.fixture.invalid/${line.trim()}`)}`).join("\n"));
+          `http://hg.localhost/seg?u=${encodeURIComponent(`https://media.fixture.invalid/${line.trim()}?ticket=${ticket}`)}`).join("\n"));
         kind = "application/vnd.apple.mpegurl";
       } else if (url.pathname === "/seg") {
         fragment = basename(new URL(url.searchParams.get("u")).pathname);
@@ -163,16 +164,78 @@ async function seekChecks(page, legacy) {
 async function stallCheck(page) {
   await loadPlayer(page);
   await page.waitForFunction(() => { const v = document.querySelector("video"); return v.buffered.length && v.buffered.end(0) >= 30; });
-  await page.evaluate(async () => { await window.playerSeekFixture.setLogging(true); window.playerSeekFixture.pauseBuffering(); });
-  await clickProgress(page, .8);
-  const logs = await waitLog(page, "seek.timeout");
-  const timeout = logs.find(e => e.event === "seek.timeout");
-  assert.equal(timeout.data.buffering_enabled, false);
-  assert(timeout.data.ready < 3 && timeout.data.seeking, "Timeout must capture the stalled media state");
-  await page.evaluate(() => window.playerSeekFixture.resumeBuffering());
-  await waitLog(page, "seek.resumed");
-  return { fault_injected: true, timeout_ms: timeout.data.elapsed_ms };
+  await page.evaluate(() => window.playerSeekFixture.setLogging(true));
+  const targetBuffered = await page.locator("video").evaluate(v =>
+    Array.from({ length: v.buffered.length }, (_, i) => i).some(i =>
+      v.buffered.start(i) <= v.duration * .8 && v.buffered.end(i) >= v.duration * .8));
+  assert.equal(targetBuffered, false, "Fault-injection target must require a new fragment");
+  let release;
+  let blocked = false;
+  const gate = new Promise(done => { release = done; });
+  const holdFragment = async route => {
+    blocked = true;
+    await gate;
+    await route.continue();
+  };
+  await page.route("**/seg?*", holdFragment);
+  try {
+    await clickProgress(page, .8);
+    const logs = await waitLog(page, "seek.timeout");
+    const timeout = logs.find(e => e.event === "seek.timeout");
+    assert(blocked, "The seek must wait on a held fragment request");
+    assert(timeout.data.ready < 3 && timeout.data.seeking, "Timeout must capture the stalled media state");
+    release();
+    const recovered = await waitLog(page, "seek.resumed");
+    assert(recovered.some(e => e.event === "seek.resumed" && e.data.seek === timeout.data.seek),
+      "Releasing the network must recover the stalled seek");
+    return { fault_injected: true, timeout_ms: timeout.data.elapsed_ms };
+  } finally {
+    release();
+    await page.unroute("**/seg?*", holdFragment);
+  }
 }
+async function expiredStreamCheck(page) {
+  await loadPlayer(page);
+  await page.evaluate(() => window.playerSeekFixture.setLogging(true));
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return v.buffered.length && v.buffered.end(0) >= 30;
+  });
+  const target = .8 * await page.locator("video").evaluate(v => v.duration);
+  let rejected = 0;
+  let rejectReplacement = false;
+  await page.route("**/seg?*", route => {
+    const request = new URL(new URL(route.request().url()).searchParams.get("u"));
+    const ticket = request.searchParams.get("ticket");
+    const earlyFragment = Number(/seg(\d+)\.ts$/.exec(request.pathname)?.[1]) < 8;
+    if (ticket !== "1" && !(rejectReplacement && ticket === "2" && earlyFragment)) return route.continue();
+    rejected++;
+    return route.fulfill({ status: 403, headers: { "Access-Control-Allow-Origin": "*" } });
+  });
+  await clickProgress(page, .8);
+  await page.waitForFunction(() => window.playerSeekFixture.playRequests === 2, null, { timeout: 5000 });
+  await page.waitForFunction(target => {
+    const v = document.querySelector("video");
+    return v && !v.paused && v.currentTime > target + .5 && v.currentTime < target + 5;
+  }, target);
+  assert(rejected > 0, "The original stream must fail with an expired fragment");
+  assert.equal(await page.getByText("视频暂时无法加载", { exact: true }).count(), 0);
+
+  // Another immediate denial must expose manual recovery instead of looping.
+  rejectReplacement = true;
+  await clickProgress(page, .1);
+  const retry = page.getByRole("button", { name: "重新加载", exact: true });
+  await retry.waitFor({ state: "visible" });
+  assert.equal(await page.evaluate(() => window.playerSeekFixture.playRequests), 2);
+  await retry.click();
+  await page.waitForFunction(() => window.playerSeekFixture.playRequests === 3);
+  await page.waitForFunction(() => {
+    const v = document.querySelector("video");
+    return v && !v.paused && v.currentTime > 9.5 && v.currentTime < 15;
+  });
+  return { rejected_fragments: rejected, playback_requests: 3 };
+}
+
 async function managedMediaCheck(page) {
   // Chromium supplies real MSE decoding/buffering; only the MMS constructor and streaming
   // events are simulated. This tests the hls.js workaround, not macOS WebKit itself.
@@ -312,7 +375,7 @@ try {
     const result = { name, status: "running", started: new Date().toISOString() }; report.cases.push(result);
     let deadline;
     try {
-      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : lifecycleCheck(page);
+      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : name === "expired" ? expiredStreamCheck(page) : lifecycleCheck(page);
       result.metrics = await Promise.race([action, new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("Scenario exceeded 45 seconds")), 45000); })]);
       assert.deepEqual(pageErrors, [], "Browser script errors");
       assert.deepEqual(externalRequests, [], "Unexpected external network requests");

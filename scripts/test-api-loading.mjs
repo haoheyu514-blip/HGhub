@@ -24,7 +24,7 @@ try {
     if (new URL(url).origin === new URL(origin).origin) return route.continue();
     report.external.push(url); return route.abort();
   });
-  const complete = (cmd, key, result) => page.evaluate(args => window.apiLoadingFixture.complete(...args), [cmd, key, result]);
+  const complete = (cmd, key, result, pages) => page.evaluate(args => window.apiLoadingFixture.complete(...args), [cmd, key, result, pages]);
   const calls = () => page.evaluate(() => window.apiLoadingFixture.history);
   const visible = async locator => { await locator.waitFor({ state: "visible" }); };
 
@@ -41,6 +41,36 @@ try {
   await visible(page.getByText("暂无视频", { exact: true }));
   assert.equal(await page.locator(".spinner").count(), 0);
   report.passed.push("Home: 404 ends loading, readable error, explicit retry, empty result");
+
+  await page.goto(`${origin}tests/api-loading.html?page=home`);
+  const homeTab = page.getByRole("button", { name: "首页", exact: true });
+  const video = id => page.getByText(`推荐视频 ${id}`, { exact: true }).first();
+  const feedPages = async () => (await calls()).filter(r => r.cmd === "api_feed").map(r => r.args.page);
+  const waitForFeed = count => page.waitForFunction(
+    count => window.apiLoadingFixture.history.filter(r => r.cmd === "api_feed").length >= count,
+    count, { timeout: 3000 },
+  );
+  await waitForFeed(1);
+  await complete("api_feed", "", "item", 2);
+  await visible(video(991));
+  await homeTab.click();
+  await waitForFeed(2);
+  await homeTab.click();
+  assert.deepEqual(await feedPages(), [1, 2], "Rapid clicks must not start duplicate refreshes");
+  await complete("api_feed", "", "503");
+  await visible(video(991));
+  await homeTab.click();
+  await waitForFeed(3);
+  assert.deepEqual(await feedPages(), [1, 2, 2], "A failed refresh must retry the same batch");
+  await complete("api_feed", "", "item", 2);
+  await visible(video(992));
+  assert.equal(await video(991).count(), 0, "Refresh must replace the previous batch");
+  await homeTab.click();
+  await waitForFeed(4);
+  assert.deepEqual(await feedPages(), [1, 2, 2, 1], "Refresh must wrap around after the last batch");
+  await complete("api_feed", "", "item", 2);
+  await visible(video(991));
+  report.passed.push("Home: clicking the active sidebar tab replaces recommendations, handles failure and repeat clicks, and wraps at the last batch");
 
   await page.goto(`${origin}tests/api-loading.html`);
   await page.waitForFunction(() => window.apiLoadingFixture.ready);
