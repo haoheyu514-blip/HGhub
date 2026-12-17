@@ -38,7 +38,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const videoRef = useRef<VideoHandle>(null);
   const [index, setIndex] = useState(startIndex);
   const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
-  const [details, setDetails] = useState<Record<number, Detail>>({});
+  const [details, setDetails] = useState<Record<number, Detail | null>>({});
   const [playUrls, setPlayUrls] = useState<Record<string, string>>({});
   const [cards] = useState<Record<number, VideoCard>>({});
   const [posts, setPosts] = useState<Record<number, Post>>({});
@@ -57,13 +57,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const lastAutomaticReload = useRef<{ key: string; at: number } | null>(null);
   const [panel, setPanel] = useState<"episodes" | "comments" | "article" | "detail" | null>(null);
   const [descOpen, setDescOpen] = useState(false);
-  /* 续播：拿到时长后跳回历史进度或重新加载前的位置 */
-  const resumeRef = useRef<{ key: string; t: number } | null>(
-    startTime && startTime > 1 ? { key: `${videoIds[startIndex]}:${startEp || 1}`, t: startTime } : null,
-  );
-  /* 观看进度：onTime 里节流写回 store，卸载时再兜一次 */
-  const liveRef = useRef({ id: 0, ep: 1, dur: 0, t: 0 });
-  const lastSaveRef = useRef(0);
+  /* 每集只套用一次历史位置；重新拉地址时单独保留当前播放位置。 */
+  const resumedKeys = useRef(new Set<string>());
+  const reloadResume = useRef(new Map<string, number>());
   const theater = store.theater;
   const setTheater = store.setTheater;
   const fs = store.fs;
@@ -127,8 +123,15 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   const curId = videoIds[index];
   const detail = details[curId];
-  const curEp = epMap[curId] || 1;
+  const progress = kind === "video" ? store.history.find((entry) => entry.id === curId) : undefined;
+  const requestedEp = epMap[curId] ?? progress?.ep ?? 1;
+  const checkingEpisode = kind === "video" && requestedEp > 1 && detail === undefined;
+  const curEp = detail && !detail.episodes.some((ep) => ep.ep_num === requestedEp) ? 1 : requestedEp;
   const playKey = `${curId}:${curEp}`;
+  const watch = useMemo(() => ({
+    id: curId, ep: curEp, dur: 0, t: 0, played: 0, lastSave: 0, savedTime: -1,
+    media: null as HTMLVideoElement | null, position: 0, seeking: false,
+  }), [curId, curEp]);
   const playUrl = playUrls[playKey] || "";
   useEffect(() => { videoRef.current?.trace("page.active", { active, view: mode, video_id: curId, episode: curEp }); }, [active, mode, curId, curEp]);
   const episodes = detail?.episodes || [];
@@ -136,7 +139,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   const reloadPlayback = () => {
     const position = videoRef.current?.el()?.currentTime;
-    if (position && Number.isFinite(position)) resumeRef.current = { key: playKey, t: position };
+    if (position && Number.isFinite(position) && position > 1) reloadResume.current.set(playKey, position);
     setErr("");
     setWaiting(true);
     setPlayUrls((urls) => {
@@ -158,28 +161,45 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setErr(message);
   };
 
-  /* 观看进度：onTime 里每 5 秒落一次；拖动进度条期间忽略底层 timeupdate 防止进度条回跳 */
+  /* 累计实际播放时长，续播跳转和拖动进度条都不计入。 */
   const onTimeTick = (t: number) => {
-    liveRef.current = { id: curId, ep: curEp, dur: duration, t };
+    const media = videoRef.current?.el();
+    if (!media) return;
+    if (watch.media !== media) {
+      watch.media = media;
+      watch.position = 0;
+      watch.seeking = false;
+    }
+    if (media.seeking || watch.seeking) return;
+    if (active && t > watch.position) {
+      watch.played += (t - watch.position) / media.playbackRate;
+      watch.t = t;
+    }
+    watch.position = t;
     if (!barScrub.current && gesture.current?.mode !== "scrub") {
       setTime(t);
     }
     const now = Date.now();
-    if (duration > 0 && now - lastSaveRef.current > 5000) {
-      lastSaveRef.current = now;
-      addHistory(curId, curEp, t, duration);
+    if (active && watch.dur > 0 && watch.played >= 5 && now - watch.lastSave >= 5000) {
+      watch.lastSave = now;
+      watch.savedTime = watch.t;
+      addHistory(curId, curEp, watch.t, watch.dur);
     }
   };
 
-  /* 拿到时长后恢复当前集的进度，避开片尾 */
+  /* 拿到时长后恢复当前集的进度，避开片尾。 */
   const onDurationTick = (d: number) => {
     setDuration(d);
-    liveRef.current = { ...liveRef.current, dur: d };
-    const r = resumeRef.current;
-    if (r && r.key === playKey && r.t > 1 && (!d || r.t < d - 3)) {
-      resumeRef.current = null;
-      videoRef.current?.seek(r.t, "history_resume");
-      setTime(r.t);
+    watch.dur = d;
+    const retryTime = reloadResume.current.get(playKey);
+    if (retryTime === undefined && resumedKeys.current.has(playKey)) return;
+    resumedKeys.current.add(playKey);
+    reloadResume.current.delete(playKey);
+    const initialTime = index === startIndex && curEp === (startEp ?? 1) ? startTime : undefined;
+    const t = retryTime ?? initialTime ?? (progress?.ep === curEp ? progress.t : 0);
+    if (t > 1 && t < d - 3) {
+      videoRef.current?.seek(t, "history_resume");
+      setTime(t);
     }
   };
 
@@ -367,7 +387,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
     need.forEach((id) => {
       if (details[id]) return;
-      api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
+      api.video(id).catch(() => null).then((d) => {
+        if (alive) setDetails((m) => ({ ...m, [id]: d }));
+      });
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -387,7 +409,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
 
   /* 拉播放地址 */
   useEffect(() => {
-    if (!curId) return;
+    if (!curId || checkingEpisode) return;
     if (playUrls[playKey]) return;
     let alive = true;
     api.play(curId, curEp)
@@ -395,12 +417,11 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         if (!alive) return;
         if (!info?.video_url) throw new Error("暂无播放地址");
         setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-        addHistory(curId, curEp);
       })
       .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [curId, curEp, playTry]);
+  }, [curId, curEp, checkingEpisode, playTry]);
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {
@@ -428,12 +449,16 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   /* 倍速同步（长按 2x / 锁定 2x / 基准倍速） */
   useEffect(() => { videoRef.current?.rate(effRate); }, [effRate, playKey]);
 
-  /* 离开播放页时把最后位置落盘并清理计时器 */
+  /* 切剧、切集或离开当前播放页时补存已经看够 5 秒的位置。 */
+  useEffect(() => () => {
+    if (active && watch.dur > 0 && watch.played >= 5 && watch.t !== watch.savedTime) {
+      watch.savedTime = watch.t;
+      watch.lastSave = Date.now();
+      addHistory(watch.id, watch.ep, watch.t, watch.dur);
+    }
+  }, [watch, active, addHistory]);
   useEffect(() => () => {
     clearTapTimer();
-    const s = liveRef.current;
-    if (s.id && s.dur) addHistory(s.id, s.ep, s.t, s.dur);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /* 键盘 */
@@ -784,6 +809,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   };
 
   const pickEp = (ep: number) => {
+    const key = `${curId}:${ep}`;
+    resumedKeys.current.add(key);
+    reloadResume.current.delete(key);
+    if (ep === curEp) videoRef.current?.seek(0, "episode_pick");
     setEpMap((m) => ({ ...m, [curId]: ep }));
     setPanel(null);
   };
@@ -840,6 +869,7 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                     onPointerCancel={(e) => onUp(e, true)}
                     onLostPointerCapture={(e) => onUp(e, true)}>
                     <VideoSurface
+                      key={playKey}
                       ref={videoRef}
                       src={playUrl}
                       poster={fs ? undefined : posterUrl}
@@ -856,6 +886,13 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
                       isGesturing={zoom.gesturing}
                       onClick={() => { if (isDesktop) videoRef.current?.toggle(); }}
                       onTime={onTimeTick}
+                      onSeeking={() => { watch.media = videoRef.current?.el() ?? null; watch.seeking = true; }}
+                      onSeeked={(media) => {
+                        watch.media = media;
+                        watch.position = media.currentTime;
+                        watch.seeking = false;
+                        if (!barScrub.current && gesture.current?.mode !== "scrub") setTime(media.currentTime);
+                      }}
                       onDuration={onDurationTick}
                       onSize={(w, h) => setVsize({ w, h })}
                       onPlaying={() => { setPaused(false); setWaiting(false); setErr(""); }}

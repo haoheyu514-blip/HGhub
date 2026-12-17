@@ -34,6 +34,8 @@ type Props = {
   volume?: number;
   rate?: number;
   onTime?: (t: number) => void;
+  onSeeking?: () => void;
+  onSeeked?: (video: HTMLVideoElement) => void;
   onDuration?: (d: number) => void;
   onSize?: (w: number, h: number) => void;
   onPlaying?: () => void;
@@ -50,7 +52,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   { src, poster, autoPlay = true, active = true, diagnosticContext = {}, muted = false, loop = false, fit = "contain",
     scale = 1, panX = 0, panY = 0, isGesturing = false,
     volume = 1, rate = 1,
-    onTime, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
+    onTime, onSeeking, onSeeked, onDuration, onSize, onPlaying, onPause, onWaiting, onEnded, onError, onClick, className = "" },
   ref,
 ) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -371,9 +373,10 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
           reportSizeAndDuration(e.target as HTMLVideoElement);
           if (activity.isActive()) onPlaying?.();
         }}
-        onSeeking={() => onWaiting?.()}
+        onSeeking={() => { onSeeking?.(); onWaiting?.(); }}
         onSeeked={() => {
           const v = videoRef.current;
+          if (v) onSeeked?.(v);
           if (v && !v.paused && activity.isActive()) onPlaying?.();
         }}
         onEnded={() => {

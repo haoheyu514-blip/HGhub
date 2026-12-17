@@ -244,11 +244,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       const entry: WatchProgress = {
         id,
         ep: ep ?? prev?.ep ?? 1,
-        t: epChanged ? 0 : (t ?? prev?.t ?? 0),
+        // 换集且未提供本集位置时归零，避免继承上一集的秒数。
+        t: t ?? (epChanged ? 0 : prev?.t ?? 0),
         dur: dur ?? prev?.dur ?? 0,
         at: Date.now(),
       };
-      return { ...s, history: [entry, ...s.history.filter((x) => x.id !== id)].slice(0, 80) };
+      return { ...s, history: [entry, ...s.history.filter((x) => x.id !== id)].slice(0, 200) };
     });
   }, []);
   const clearHistory = useCallback(() => setP((s) => ({ ...s, history: [] })), []);
